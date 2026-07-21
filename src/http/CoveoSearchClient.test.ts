@@ -3,6 +3,9 @@ import { CoveoSearchClient } from './CoveoSearchClient';
 import { NetworkError }      from '../errors/NetworkError';
 import { CoveoConfig }       from '../models/CoveoConfig';
 
+/** Skips real retry delays so tests stay fast. */
+const noopSleep = async (_ms: number): Promise<void> => {};
+
 const MOCK_CONFIG: CoveoConfig = {
     accessToken:    'test-token',
     organizationId: 'test-org',
@@ -20,7 +23,8 @@ const MOCK_COVEO_RESPONSE = {
 };
 
 describe('CoveoSearchClient', () => {
-    const client = new CoveoSearchClient();
+    // Use a no-op sleepFn so retry back-offs don't add real latency to the test suite.
+    const client = new CoveoSearchClient({ sleepFn: noopSleep });
     let mockFetch: jest.Mock<(...args: any[]) => Promise<any>>;
 
     beforeEach(() => {
@@ -127,5 +131,44 @@ describe('CoveoSearchClient', () => {
         // Should not throw even though group 1 failed
         const products = await client.searchAllGroups(MOCK_CONFIG);
         expect(products.length).toBeGreaterThan(0);
+    });
+
+    // ── Retry behaviour ────────────────────────────────────────────────────────
+
+    it('does NOT retry on a 4xx response — fetch is called only once', async () => {
+        mockFetch.mockResolvedValue({ ok: false, status: 401 });
+
+        await expect(client.searchByGroup(MOCK_CONFIG, 'Pacing systems'))
+            .rejects.toThrow(NetworkError);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('retries on a 5xx response and resolves when a later attempt succeeds', async () => {
+        mockFetch
+            .mockResolvedValueOnce({ ok: false, status: 503 })
+            .mockResolvedValueOnce({ ok: true, json: async () => MOCK_COVEO_RESPONSE });
+
+        const products = await client.searchByGroup(MOCK_CONFIG, 'Pacing systems');
+        expect(products).toHaveLength(2);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('exhausts all retries and rethrows after repeated 5xx failures', async () => {
+        mockFetch.mockResolvedValue({ ok: false, status: 500 });
+
+        await expect(client.searchByGroup(MOCK_CONFIG, 'Pacing systems'))
+            .rejects.toThrow(NetworkError);
+        expect(mockFetch).toHaveBeenCalledTimes(4); // 1 initial + 3 retries
+    });
+
+    it('attaches the HTTP status code to the thrown NetworkError', async () => {
+        mockFetch.mockResolvedValue({ ok: false, status: 503 });
+
+        const error = await client
+            .searchByGroup(MOCK_CONFIG, 'Pacing systems')
+            .catch((e) => e);
+
+        expect(error).toBeInstanceOf(NetworkError);
+        expect((error as NetworkError).statusCode).toBe(503);
     });
 });

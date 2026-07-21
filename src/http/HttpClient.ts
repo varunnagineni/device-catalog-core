@@ -1,4 +1,5 @@
 import { NetworkError } from '../errors/NetworkError';
+import { withRetry, RetryOptions } from '../utils/withRetry';
 
 const DEFAULT_HEADERS: Record<string, string> = {
     'User-Agent':
@@ -11,11 +12,27 @@ const DEFAULT_HEADERS: Record<string, string> = {
 };
 
 export class HttpClient {
+    private readonly retryOptions: RetryOptions;
+
+    /**
+     * @param retryOptions - Override retry behaviour (retries, baseDelayMs, sleepFn).
+     *   Defaults: 3 retries with 1 s → 2 s → 4 s exponential backoff.
+     *   Pass `{ sleepFn: async () => {} }` in tests to skip real delays.
+     */
+    constructor(retryOptions: RetryOptions = {}) {
+        this.retryOptions = retryOptions;
+    }
+
     /**
      * Fetches a URL and returns the raw HTML string.
-     * Uses native Node 20 fetch — no external HTTP library required.
+     * Automatically retries up to 3 times on transient failures (5xx, timeouts,
+     * network errors). Client errors (4xx) are thrown immediately without retrying.
      */
     async fetchHtml(url: string, timeoutMs = 30_000): Promise<string> {
+        return withRetry(() => this._doFetch(url, timeoutMs), this.retryOptions);
+    }
+
+    private async _doFetch(url: string, timeoutMs: number): Promise<string> {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -27,7 +44,8 @@ export class HttpClient {
 
             if (!response.ok) {
                 throw new NetworkError(
-                    `HTTP ${response.status} ${response.statusText} for URL: ${url}`
+                    `HTTP ${response.status} ${response.statusText} for URL: ${url}`,
+                    response.status
                 );
             }
 
@@ -47,4 +65,3 @@ export class HttpClient {
         }
     }
 }
-

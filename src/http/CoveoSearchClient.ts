@@ -1,6 +1,7 @@
 import { CoveoConfig } from '../models/CoveoConfig';
 import { RawProduct } from '../models/RawProduct';
 import { NetworkError } from '../errors/NetworkError';
+import { withRetry, RetryOptions } from '../utils/withRetry';
 
 const COVEO_ENDPOINT       = 'https://platform.cloud.coveo.com/rest/search/v2';
 // Medtronic's org is HIPAA-hosted (see CoveoConfig.useHipaaEndPoint). Requests made
@@ -76,14 +77,37 @@ interface CoveoResponse {
 }
 
 export class CoveoSearchClient {
+  private readonly retryOptions: RetryOptions;
+
   /**
-   * Queries Coveo for a single product group and maps the results
-   * to RawProduct objects.
+   * @param retryOptions - Override retry behaviour (retries, baseDelayMs, sleepFn).
+   *   Defaults: 3 retries with 1 s → 2 s → 4 s exponential backoff.
+   *   Pass `{ sleepFn: async () => {} }` in tests to skip real delays.
+   */
+  constructor(retryOptions: RetryOptions = {}) {
+    this.retryOptions = retryOptions;
+  }
+
+  /**
+   * Queries Coveo for a single product group and maps the results to RawProduct objects.
+   * Automatically retries up to 3 times on transient failures (5xx, timeouts, network
+   * errors). Client errors (4xx) are thrown immediately without retrying.
    */
   async searchByGroup(
     config: CoveoConfig,
     groupName: string,
     timeoutMs = 30_000
+  ): Promise<RawProduct[]> {
+    return withRetry(
+      () => this._doSearch(config, groupName, timeoutMs),
+      this.retryOptions
+    );
+  }
+
+  private async _doSearch(
+    config: CoveoConfig,
+    groupName: string,
+    timeoutMs: number
   ): Promise<RawProduct[]> {
     const fieldValues = PRODUCT_GROUP_FIELD_VALUES[groupName as (typeof PRODUCT_GROUPS)[number]]
       ?? [groupName];
@@ -120,12 +144,12 @@ export class CoveoSearchClient {
       });
 
       if (!response.ok) {
-        // Log the full response body on 401 to aid diagnosis
         const detail = response.status === 401
           ? ' — check that the Coveo token is current and Origin header is correct'
           : '';
         throw new NetworkError(
-          `Coveo API responded with HTTP ${response.status} for group "${groupName}"${detail}`
+          `Coveo API responded with HTTP ${response.status} for group "${groupName}"${detail}`,
+          response.status
         );
       }
 
